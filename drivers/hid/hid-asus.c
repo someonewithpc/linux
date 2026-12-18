@@ -26,12 +26,14 @@
 #include <linux/dmi.h>
 #include <linux/hid.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_data/x86/asus-wmi.h>
 #include <linux/input/mt.h>
 #include <linux/usb.h> /* For to_usb_interface for T100 touchpad intf check */
 #include <linux/power_supply.h>
 #include <linux/platform_profile.h>
 #include <linux/leds.h>
+#include <linux/lockdep.h>
 #include <linux/types.h>
 
 #include "hid-ids.h"
@@ -166,6 +168,16 @@ struct asus_touchpad_info {
 struct asus_drvdata {
 	unsigned long quirks;
 	struct hid_device *hdev;
+	/*
+	 * Serializes command exchanges on the vendor feature reports.
+	 * A write (e.g. a deferred keyboard backlight update from the
+	 * worker) must not interleave between the SET_REPORT and
+	 * GET_REPORT of a request/response pair, or the GET reads the
+	 * response of the wrong report. Leaf lock, sleepable only: never
+	 * taken from the atomic raw_event/event entry points, which only
+	 * enqueue work.
+	 */
+	struct mutex cmd_lock;
 	struct input_dev *input;
 	struct input_dev *tp_kbd_input;
 	struct asus_worker *worker;
@@ -181,6 +193,11 @@ struct asus_drvdata {
 	bool fn_lock;
 	struct asus_xgm_led *xgm_led;
 };
+
+static struct mutex *asus_cmd_lock(struct hid_device *hdev)
+{
+	return &((struct asus_drvdata *)hid_get_drvdata(hdev))->cmd_lock;
+}
 
 /**
  * asus_find_report() - Find a report of the given type by its ID
@@ -236,10 +253,23 @@ static size_t asus_kbd_report_len(struct hid_device *hdev, u8 report_id)
 	return asus_report_len(hdev, report_id) ?: FEATURE_KBD_REPORT_SIZE;
 }
 
-static int asus_kbd_set_report(struct hid_device *hdev, const u8 *buf, size_t buf_size)
+/**
+ * asus_kbd_set_report_locked() - Send a feature report without PM handling
+ * @hdev: HID device
+ * @buf: buffer containing the report data, report ID first
+ * @buf_size: size of @buf
+ *
+ * Locked variant of asus_kbd_set_report() for command exchanges: the
+ * caller must hold asus_cmd_lock(hdev) across the whole exchange so no
+ * other report write can interleave with the paired GET_REPORT.
+ *
+ * Return: count of data transferred, negative errno on failure.
+ */
+static int asus_kbd_set_report_locked(struct hid_device *hdev, const u8 *buf, size_t buf_size)
 {
 	size_t hw_len;
-	int ret;
+
+	lockdep_assert_held(asus_cmd_lock(hdev));
 
 	if (!buf || !buf_size)
 		return -EINVAL;
@@ -270,24 +300,34 @@ static int asus_kbd_set_report(struct hid_device *hdev, const u8 *buf, size_t bu
 
 	memcpy(dmabuf, buf, buf_size);
 
-	/* The device may be runtime suspended, e.g. for a deferred backlight change */
-	ret = hid_hw_power(hdev, PM_HINT_FULLON);
-	if (ret < 0)
-		return ret;
-
 	/*
 	 * The report ID should be set from the incoming buffer due to LED and
 	 * key interfaces having different pages. Short payloads are zero-padded
 	 * to the exact report size the hardware expects for this report ID.
 	 */
-	ret = hid_hw_raw_request(hdev, buf[0], dmabuf, hw_len, HID_FEATURE_REPORT,
+	return hid_hw_raw_request(hdev, buf[0], dmabuf, hw_len, HID_FEATURE_REPORT,
 				 HID_REQ_SET_REPORT);
+}
+
+static int asus_kbd_set_report(struct hid_device *hdev, const u8 *buf, size_t buf_size)
+{
+	int ret;
+
+	/* The device may be runtime suspended, e.g. for a deferred backlight change */
+	ret = hid_hw_power(hdev, PM_HINT_FULLON);
+	if (ret < 0)
+		return ret;
+
+	scoped_guard(mutex, asus_cmd_lock(hdev))
+		ret = asus_kbd_set_report_locked(hdev, buf, buf_size);
+
 	hid_hw_power(hdev, PM_HINT_NORMAL);
+
 	return ret;
 }
 
 /**
- * asus_kbd_get_report() - Read a report sized from the descriptor
+ * asus_kbd_get_report_locked() - Read a report sized from the descriptor
  * @hdev: HID device
  * @report_id: report ID to read
  * @buf: buffer to store the report in
@@ -297,13 +337,19 @@ static int asus_kbd_set_report(struct hid_device *hdev, const u8 *buf, size_t bu
  * for @report_id. The device may answer with a short read, and only the
  * bytes that fit in @buf are copied into it.
  *
+ * Locked variant for command exchanges: the caller must hold
+ * asus_cmd_lock(hdev) across the whole exchange so no other report write
+ * can interleave between the SET_REPORT and this GET_REPORT.
+ *
  * Return: count of data transferred, negative errno on failure.
  */
-static int asus_kbd_get_report(struct hid_device *hdev, u8 report_id,
-			       u8 *buf, size_t buf_size)
+static int asus_kbd_get_report_locked(struct hid_device *hdev, u8 report_id,
+				      u8 *buf, size_t buf_size)
 {
 	size_t hw_len = asus_report_len(hdev, report_id);
 	int ret;
+
+	lockdep_assert_held(asus_cmd_lock(hdev));
 
 	/* No declared feature report: read the requested size, as before. */
 	if (!hw_len)
@@ -783,7 +829,14 @@ static int asus_kbd_init(struct hid_device *hdev, u8 report_id)
 	size_t len = min(sizeof(buf), hw_len);
 	int ret;
 
-	ret = asus_kbd_set_report(hdev, buf, len);
+	/*
+	 * The handshake SET+GET must be atomic against other report writes. The
+	 * device is awake here, and a reset-resume must not take a runtime PM
+	 * reference, so use the variants without PM handling.
+	 */
+	guard(mutex)(asus_cmd_lock(hdev));
+
+	ret = asus_kbd_set_report_locked(hdev, buf, len);
 	if (ret < 0) {
 		hid_err(hdev, "Asus handshake %02x failed to send: %d\n",
 			report_id, ret);
@@ -794,7 +847,7 @@ static int asus_kbd_init(struct hid_device *hdev, u8 report_id)
 	if (!readbuf)
 		return -ENOMEM;
 
-	ret = asus_kbd_get_report(hdev, report_id, readbuf, hw_len);
+	ret = asus_kbd_get_report_locked(hdev, report_id, readbuf, hw_len);
 	if (ret < 0) {
 		hid_warn(hdev, "Asus handshake %02x failed to receive ack: %d\n",
 			 report_id, ret);
@@ -825,17 +878,23 @@ static int asus_kbd_get_functions(struct hid_device *hdev,
 	if (hw_len < 7)
 		return -EINVAL;
 
-	ret = asus_kbd_set_report(hdev, buf, sizeof(buf));
-	if (ret < 0) {
-		hid_err(hdev, "Asus failed to send configuration command: %d\n", ret);
-		return ret;
-	}
-
 	u8 *readbuf __free(kfree) = kzalloc(hw_len, GFP_KERNEL);
 	if (!readbuf)
 		return -ENOMEM;
 
-	ret = asus_kbd_get_report(hdev, report_id, readbuf, hw_len);
+	ret = hid_hw_power(hdev, PM_HINT_FULLON);
+	if (ret < 0)
+		return ret;
+
+	/* The configuration SET+GET must be atomic against other report writes. */
+	scoped_guard(mutex, asus_cmd_lock(hdev)) {
+		ret = asus_kbd_set_report_locked(hdev, buf, sizeof(buf));
+		if (ret >= 0)
+			ret = asus_kbd_get_report_locked(hdev, report_id, readbuf, hw_len);
+	}
+
+	hid_hw_power(hdev, PM_HINT_NORMAL);
+
 	if (ret < 0) {
 		hid_err(hdev, "Asus failed to request functions: %d\n", ret);
 		return ret;
@@ -864,11 +923,19 @@ static int asus_kbd_disable_oobe(struct hid_device *hdev)
 	};
 	int ret;
 
-	for (size_t i = 0; i < ARRAY_SIZE(init); i++) {
-		ret = asus_kbd_set_report(hdev, init[i], sizeof(init[i]));
-		if (ret < 0)
-			return ret;
+	ret = hid_hw_power(hdev, PM_HINT_FULLON);
+	if (ret < 0)
+		return ret;
+
+	scoped_guard(mutex, asus_cmd_lock(hdev)) {
+		for (size_t i = 0; i < ARRAY_SIZE(init) && ret >= 0; i++)
+			ret = asus_kbd_set_report_locked(hdev, init[i], sizeof(init[i]));
 	}
+
+	hid_hw_power(hdev, PM_HINT_NORMAL);
+
+	if (ret < 0)
+		return ret;
 
 	hid_info(hdev, "Disabled OOBE for keyboard\n");
 	return 0;
@@ -979,6 +1046,12 @@ static void asus_work(struct work_struct *work)
 	if (!action)
 		return;
 
+	/*
+	 * The feature report writes below go through asus_kbd_set_report(),
+	 * which takes cmd_lock per write: a write can never interleave
+	 * inside a request/response exchange, and the lock is not held
+	 * longer than the transfer itself.
+	 */
 	switch (action->type) {
 	case BRIGHTNESS_SET:
 		asus_kbd_set_brightness(worker->hdev, action->data.brightness);
@@ -1105,17 +1178,26 @@ static int mcu_request_version(struct hid_device *hdev)
 	if (!response)
 		return -ENOMEM;
 
-	ret = asus_kbd_set_report(hdev, request, sizeof(request));
+	ret = hid_hw_power(hdev, PM_HINT_FULLON);
 	if (ret < 0)
 		return ret;
 
-	/*
-	 * The ROG Ally MCU reuses the same buffer length for all
-	 * feature reports, moreover attempting to read the length
-	 * of FEATURE_REPORT_ID is unreliable.
-	 */
-	ret = hid_hw_raw_request(hdev, FEATURE_REPORT_ID, response, hw_len,
-				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
+	/* The version SET+GET must be atomic against other report writes. */
+	scoped_guard(mutex, asus_cmd_lock(hdev)) {
+		ret = asus_kbd_set_report_locked(hdev, request, sizeof(request));
+		if (ret >= 0) {
+			/*
+			 * The ROG Ally MCU reuses the same buffer length for all
+			 * feature reports, moreover attempting to read the length
+			 * of FEATURE_REPORT_ID is unreliable.
+			 */
+			ret = hid_hw_raw_request(hdev, FEATURE_REPORT_ID, response, hw_len,
+						 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
+		}
+	}
+
+	hid_hw_power(hdev, PM_HINT_NORMAL);
+
 	if (ret < 0)
 		return ret;
 
@@ -1590,18 +1672,17 @@ static int asus_start_multitouch(struct hid_device *hdev)
 	static const unsigned char buf[] = {
 		FEATURE_REPORT_ID, 0x00, 0x03, 0x01, 0x00
 	};
-	unsigned char *dmabuf = kmemdup(buf, sizeof(buf), GFP_KERNEL);
 
+	u8 *dmabuf __free(kfree) = kmemdup(buf, sizeof(buf), GFP_KERNEL);
 	if (!dmabuf) {
 		ret = -ENOMEM;
 		hid_err(hdev, "Asus failed to alloc dma buf: %d\n", ret);
 		return ret;
 	}
 
-	ret = hid_hw_raw_request(hdev, dmabuf[0], dmabuf, sizeof(buf),
-					HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
-
-	kfree(dmabuf);
+	scoped_guard(mutex, asus_cmd_lock(hdev))
+		ret = hid_hw_raw_request(hdev, dmabuf[0], dmabuf, sizeof(buf),
+					 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
 
 	if (ret != sizeof(buf)) {
 		hid_err(hdev, "Asus failed to start multitouch: %d\n", ret);
@@ -1716,6 +1797,8 @@ static int asus_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	drvdata = devm_kzalloc_obj(&hdev->dev, *drvdata);
 	if (drvdata == NULL)
 		return -ENOMEM;
+
+	mutex_init(&drvdata->cmd_lock);
 
 	hid_set_drvdata(hdev, drvdata);
 
