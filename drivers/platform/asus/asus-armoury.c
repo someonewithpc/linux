@@ -88,6 +88,8 @@ struct asus_armoury_priv {
 	 * sequences and dGPU connection status:
 	 * do not allow concurrent changes or changes
 	 * before a reboot if dGPU got disabled.
+	 * The activation section reads the reported GPU vendor here.
+	 * That word is covered by egpu_vendor_lock in asus-wmi.
 	 */
 	struct mutex egpu_mutex;
 
@@ -609,13 +611,32 @@ static ssize_t egpu_connected_current_value_show(struct kobject *kobj,
 	return sysfs_emit(buf, "%u\n", connected);
 }
 
-/* Values map for eGPU activation requests. */
-static u32 egpu_status_map[] = {
-	[0] = 0x00000000U,
-	[1] = 0x00000001U,
-	[2] = 0x00000101U,
-	[3] = 0x00000201U,
-};
+/* Activation values: the second byte selects the vendor of the external GPU. */
+#define ASUS_EGPU_OFF		0x0000
+#define ASUS_EGPU_ON_NVIDIA	0x0001
+#define ASUS_EGPU_ON_AMD	0x0101
+#define ASUS_EGPU_ON_INTEL	0x0201
+
+/*
+ * egpu_default_enable_value() - Activation value for the connected station
+ *
+ * Pick the value matching the GPU vendor reported for the connected station,
+ * and fall back to NVIDIA when no vendor has been reported. The caller
+ * holds egpu_mutex. asus_wmi_egpu_vendor() takes egpu_vendor_lock.
+ *
+ * Return: the activation value for the reported GPU vendor
+ */
+static u32 egpu_default_enable_value(void)
+{
+	switch (asus_wmi_egpu_vendor()) {
+	case PCI_VENDOR_ID_ATI:
+		return ASUS_EGPU_ON_AMD;
+	case PCI_VENDOR_ID_INTEL:
+		return ASUS_EGPU_ON_INTEL;
+	default:
+		return ASUS_EGPU_ON_NVIDIA;
+	}
+}
 
 /*
  * armoury_pci_rescan() - Performs a PCI rescan
@@ -649,11 +670,27 @@ static ssize_t egpu_enable_current_value_store(struct kobject *kobj, struct kobj
 	if (err)
 		return err;
 
-	if (requested >= ARRAY_SIZE(egpu_status_map))
+	if (requested > 3)
 		return -EINVAL;
-	enable = egpu_status_map[requested];
+
+	/*
+	 * These used to be the only way to activate an AMD or Intel GPU. Keep
+	 * accepting them, but 1 now picks the value for the connected station.
+	 */
+	if (requested > 1)
+		pr_warn_once("egpu_enable: %u is deprecated, write 1 to enable the eGPU\n",
+			     requested);
 
 	scoped_guard(mutex, &asus_armoury.egpu_mutex) {
+		if (requested == 0)
+			enable = ASUS_EGPU_OFF;
+		else if (requested == 2)
+			enable = ASUS_EGPU_ON_AMD;
+		else if (requested == 3)
+			enable = ASUS_EGPU_ON_INTEL;
+		else
+			enable = egpu_default_enable_value();
+
 		/* Ensure the eGPU is connected before attempting to activate it. */
 		if (enable) {
 			err = armoury_refresh_egpu_connected(&result);
@@ -732,7 +769,7 @@ static ssize_t egpu_enable_current_value_store(struct kobject *kobj, struct kobj
 static ssize_t egpu_enable_current_value_show(struct kobject *kobj, struct kobj_attribute *attr,
 						char *buf)
 {
-	int i, err;
+	int err;
 	u32 status;
 
 	scoped_guard(mutex, &asus_armoury.egpu_mutex) {
@@ -741,18 +778,10 @@ static ssize_t egpu_enable_current_value_show(struct kobject *kobj, struct kobj_
 			return err;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(egpu_status_map); i++) {
-		if (egpu_status_map[i] == status)
-			return sysfs_emit(buf, "%u\n", i);
-	}
+	if (status & ASUS_WMI_DSTS_UNKNOWN_BIT)
+		return -EIO;
 
-	return -EIO;
-}
-
-static ssize_t egpu_enable_possible_values_show(struct kobject *kobj, struct kobj_attribute *attr,
-						char *buf)
-{
-	return armoury_attr_enum_list(buf, ARRAY_SIZE(egpu_status_map));
+	return sysfs_emit(buf, "%u\n", !!(status & ASUS_WMI_DSTS_STATUS_BIT));
 }
 
 static bool egpu_enable_group_visible(struct kobject *kobj)
@@ -760,7 +789,7 @@ static bool egpu_enable_group_visible(struct kobject *kobj)
 	return armoury_has_devstate(ASUS_WMI_DEVID_EGPU);
 }
 
-ASUS_ATTR_GROUP_ENUM(egpu_enable, "egpu_enable", "Enable the eGPU (also disables dGPU)");
+ASUS_ATTR_GROUP_BOOL(egpu_enable, "egpu_enable", "Enable the eGPU (also disables dGPU)");
 
 /* Device memory available to APU */
 

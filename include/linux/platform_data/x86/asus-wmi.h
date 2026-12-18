@@ -214,6 +214,8 @@ int asus_hid_event(enum asus_hid_event event);
 bool asus_wmi_custom_fan_curve_is_enabled(void);
 int asus_wmi_register_event_notifier(struct notifier_block *nb);
 int asus_wmi_unregister_event_notifier(struct notifier_block *nb);
+void asus_wmi_egpu_set_vendor(u16 vendor);
+u16 asus_wmi_egpu_vendor(void);
 #else
 static inline void set_ally_mcu_hack(enum asus_ally_mcu_hack status)
 {
@@ -256,6 +258,15 @@ static inline int asus_wmi_register_event_notifier(struct notifier_block *nb)
 static inline int asus_wmi_unregister_event_notifier(struct notifier_block *nb)
 {
 	return -ENODEV;
+}
+
+static inline void asus_wmi_egpu_set_vendor(u16 vendor)
+{
+}
+
+static inline u16 asus_wmi_egpu_vendor(void)
+{
+	return 0;
 }
 #endif
 
