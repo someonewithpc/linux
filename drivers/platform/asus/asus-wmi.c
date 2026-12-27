@@ -30,6 +30,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/pci.h>
 #include <linux/pci_hotplug.h>
 #include <linux/platform_data/x86/asus-wmi.h>
@@ -803,6 +804,23 @@ static void asus_wmi_tablet_mode_get_state(struct asus_wmi *asus)
 	if (result >= 0)
 		asus_wmi_tablet_sw_report(asus, result);
 }
+
+/* Event notifier *************************************************************/
+
+static BLOCKING_NOTIFIER_HEAD(asus_wmi_event_chain);
+
+/* Listeners are called with the event code as the action and no data */
+int asus_wmi_register_event_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&asus_wmi_event_chain, nb);
+}
+EXPORT_SYMBOL_NS_GPL(asus_wmi_register_event_notifier, "ASUS_WMI");
+
+int asus_wmi_unregister_event_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&asus_wmi_event_chain, nb);
+}
+EXPORT_SYMBOL_NS_GPL(asus_wmi_unregister_event_notifier, "ASUS_WMI");
 
 /* Charging mode, 1=Barrel, 2=USB ******************************************/
 #if IS_ENABLED(CONFIG_ASUS_WMI_DEPRECATED_ATTRS)
@@ -4806,6 +4824,8 @@ static void asus_wmi_notify(union acpi_object *obj, void *context)
 		return;
 	}
 
+	/* Ignore the result, so listeners can't block hotkeys */
+	blocking_notifier_call_chain(&asus_wmi_event_chain, code, NULL);
 	asus_wmi_handle_event_code(code, asus);
 }
 

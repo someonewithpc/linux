@@ -5,6 +5,8 @@
 #include <linux/errno.h>
 #include <linux/types.h>
 
+struct notifier_block;
+
 #define ASUS_WMI_MGMT_GUID	"97845ED0-4E6D-11DE-8A39-0800200C9A66"
 #define ASUS_ACPI_UID_ASUSWMI	"ASUSWMI"
 
@@ -210,6 +212,8 @@ int asus_hid_register_listener(struct asus_hid_listener *cdev);
 void asus_hid_unregister_listener(struct asus_hid_listener *cdev);
 int asus_hid_event(enum asus_hid_event event);
 bool asus_wmi_custom_fan_curve_is_enabled(void);
+int asus_wmi_register_event_notifier(struct notifier_block *nb);
+int asus_wmi_unregister_event_notifier(struct notifier_block *nb);
 #else
 static inline void set_ally_mcu_hack(enum asus_ally_mcu_hack status)
 {
@@ -244,6 +248,14 @@ static inline int asus_hid_event(enum asus_hid_event event)
 static inline bool asus_wmi_custom_fan_curve_is_enabled(void)
 {
 	return false;
+}
+static inline int asus_wmi_register_event_notifier(struct notifier_block *nb)
+{
+	return -ENODEV;
+}
+static inline int asus_wmi_unregister_event_notifier(struct notifier_block *nb)
+{
+	return -ENODEV;
 }
 #endif
 
