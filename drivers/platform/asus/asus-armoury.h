@@ -138,8 +138,8 @@ ssize_t armoury_attr_uint_show(struct kobject *kobj, struct kobj_attribute *attr
 	}								\
 	DEFINE_SIMPLE_SYSFS_GROUP_VISIBLE(_attrname)
 
-#define __ATTR_RO_INT_GROUP_ENUM(_attrname, _wmi, _fsname, _possible, _dispname)\
-	ASUS_WMI_SHOW_INT(_attrname##_current_value, _wmi);		\
+/* Requires <_attrname>_current_value_show() */
+#define __ATTR_RO_GROUP_ENUM(_attrname, _wmi, _fsname, _possible, _dispname)	\
 	static struct kobj_attribute attr_##_attrname##_current_value =		\
 		__ASUS_ATTR_RO(_attrname, current_value);			\
 	__ATTR_SHOW_FMT(display_name, _attrname, "%s\n", _dispname);		\
@@ -159,6 +159,10 @@ ssize_t armoury_attr_uint_show(struct kobject *kobj, struct kobj_attribute *attr
 		.is_visible = SYSFS_GROUP_VISIBLE(_attrname),			\
 		.attrs = _attrname##_attrs					\
 	}
+
+#define __ATTR_RO_INT_GROUP_ENUM(_attrname, _wmi, _fsname, _possible, _dispname)\
+	ASUS_WMI_SHOW_INT(_attrname##_current_value, _wmi);			\
+	__ATTR_RO_GROUP_ENUM(_attrname, _wmi, _fsname, _possible, _dispname)
 
 #define __ATTR_RW_INT_GROUP_ENUM(_attrname, _minv, _maxv, _wmi, _fsname,\
 				 _possible, _dispname)			\
@@ -205,6 +209,9 @@ ssize_t armoury_attr_uint_show(struct kobject *kobj, struct kobj_attribute *attr
 #define ASUS_ATTR_GROUP_BOOL_RO(_attrname, _fsname, _wmi, _dispname)	\
 	__ATTR_RO_INT_GROUP_ENUM(_attrname, _wmi, _fsname, "0;1", _dispname)
 
+/* Requires <_attrname>_current_value_show() */
+#define ASUS_ATTR_GROUP_BOOL_RO_CUSTOM_SHOW(_attrname, _fsname, _wmi, _dispname)\
+	__ATTR_RO_GROUP_ENUM(_attrname, _wmi, _fsname, "0;1", _dispname)
 
 #define ASUS_ATTR_GROUP_BOOL_RW(_attrname, _fsname, _wmi, _dispname)	\
 	__ATTR_RW_INT_GROUP_ENUM(_attrname, 0, 1, _wmi, _fsname, "0;1", _dispname)
