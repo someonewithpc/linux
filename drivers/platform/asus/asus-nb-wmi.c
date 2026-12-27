@@ -721,7 +721,13 @@ static const struct key_entry asus_nb_wmi_keymap[] = {
 	{ KE_KEY, 0xAE, { KEY_FN_F5 } }, /* Fn+F5 fan mode on 2020+ */
 	{ KE_KEY, 0xB3, { KEY_PROG4 } }, /* AURA */
 	{ KE_KEY, 0xB5, { KEY_CALC } },
+	{ KE_IGNORE, 0xB9, }, /* XG Mobile plug/unplug notification */
+	{ KE_IGNORE, 0xBA, }, /* XG Mobile connect/disconnect notification */
+	{ KE_IGNORE, 0xBB, }, /* XG Mobile notification */
+	{ KE_IGNORE, 0xBC, }, /* GPU eject timeout notification */
+	{ KE_IGNORE, 0xBE, }, /* GPU eject request notification */
 	{ KE_IGNORE, 0xC0, }, /* External display connect/disconnect notification */
+	{ KE_IGNORE, 0xC2, }, /* GPU eject done notification */
 	{ KE_KEY, 0xC4, { KEY_KBDILLUMUP } },
 	{ KE_KEY, 0xC5, { KEY_KBDILLUMDOWN } },
 	{ KE_KEY, 0xCA, { KEY_F13 } }, /* Noise cancelling on Expertbook B9 */
