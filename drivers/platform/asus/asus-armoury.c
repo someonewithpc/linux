@@ -29,10 +29,12 @@
 #include <linux/kstrtox.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/pci.h>
 #include <linux/platform_data/x86/asus-wmi.h>
 #include <linux/printk.h>
 #include <linux/power_supply.h>
+#include <linux/suspend.h>
 #include <linux/sysfs.h>
 
 #include "asus-armoury.h"
@@ -89,6 +91,10 @@ struct asus_armoury_priv {
 	 */
 	struct mutex egpu_mutex;
 
+	/* Protects last_egpu_connected, which is U32_MAX if unknown */
+	struct mutex last_egpu_connected_mutex;
+	u32 last_egpu_connected;
+
 	/* Index 0 for DC, 1 for AC */
 	struct rog_tunables *rog_tunables[2];
 
@@ -101,6 +107,8 @@ struct asus_armoury_priv {
 
 static struct asus_armoury_priv asus_armoury = {
 	.egpu_mutex = __MUTEX_INITIALIZER(asus_armoury.egpu_mutex),
+	.last_egpu_connected_mutex = __MUTEX_INITIALIZER(asus_armoury.last_egpu_connected_mutex),
+	.last_egpu_connected = U32_MAX,
 };
 
 struct fw_attrs_group {
@@ -566,6 +574,41 @@ static bool dgpu_disable_group_visible(struct kobject *kobj)
 ASUS_WMI_SHOW_INT(dgpu_disable_current_value, asus_armoury.dgpu_disable_dev_id);
 ASUS_ATTR_GROUP_BOOL(dgpu_disable, "dgpu_disable", "Disable the dGPU");
 
+/*
+ * Read the state and notify userspace if it changed. Use this for every read,
+ * because reading the state can make the firmware skip its event
+ */
+static int armoury_refresh_egpu_connected(u32 *connected)
+{
+	int err;
+
+	guard(mutex)(&asus_armoury.last_egpu_connected_mutex);
+
+	err = armoury_get_devstate(NULL, connected, ASUS_WMI_DEVID_EGPU_CONNECTED);
+	if (err)
+		return err;
+
+	if (asus_armoury.last_egpu_connected != *connected)
+		sysfs_notify(&asus_armoury.fw_attr_kset->kobj, "egpu_connected", "current_value");
+
+	asus_armoury.last_egpu_connected = *connected;
+
+	return 0;
+}
+
+static ssize_t egpu_connected_current_value_show(struct kobject *kobj,
+						 struct kobj_attribute *attr, char *buf)
+{
+	u32 connected;
+	int err;
+
+	err = armoury_refresh_egpu_connected(&connected);
+	if (err)
+		return err;
+
+	return sysfs_emit(buf, "%u\n", connected);
+}
+
 /* Values map for eGPU activation requests. */
 static u32 egpu_status_map[] = {
 	[0] = 0x00000000U,
@@ -613,7 +656,7 @@ static ssize_t egpu_enable_current_value_store(struct kobject *kobj, struct kobj
 	scoped_guard(mutex, &asus_armoury.egpu_mutex) {
 		/* Ensure the eGPU is connected before attempting to activate it. */
 		if (enable) {
-			err = armoury_get_devstate(NULL, &result, ASUS_WMI_DEVID_EGPU_CONNECTED);
+			err = armoury_refresh_egpu_connected(&result);
 			if (err) {
 				pr_warn("Failed to get eGPU connection status: %d\n", err);
 				return err;
@@ -862,8 +905,9 @@ ASUS_ATTR_GROUP_BOOL_RW(panel_hd_mode, "panel_hd_mode", ASUS_WMI_DEVID_PANEL_HD,
 ASUS_ATTR_GROUP_BOOL_RW(screen_auto_brightness, "screen_auto_brightness",
 			ASUS_WMI_DEVID_SCREEN_AUTO_BRIGHTNESS,
 			"Set the panel brightness to Off<0> or On<1>");
-ASUS_ATTR_GROUP_BOOL_RO(egpu_connected, "egpu_connected", ASUS_WMI_DEVID_EGPU_CONNECTED,
-			"Show the eGPU connection status");
+ASUS_ATTR_GROUP_BOOL_RO_CUSTOM_SHOW(egpu_connected, "egpu_connected",
+				    ASUS_WMI_DEVID_EGPU_CONNECTED,
+				    "Show the eGPU connection status");
 ASUS_ATTR_GROUP_BOOL_RO(dgpu_power_state, "dgpu_power_state", ASUS_WMI_DEVID_DGPU_POWER_STATE,
 			"Show the dGPU power state (0: D3 cold, 1: D0 active)");
 ASUS_ATTR_GROUP_ROG_TUNABLE(ppt_pl1_spl, ATTR_PPT_PL1_SPL, ASUS_WMI_DEVID_PPT_PL1_SPL,
@@ -913,8 +957,59 @@ static const struct attribute_group *armoury_attr_groups[] = {
 	NULL
 };
 
+/*
+ * The firmware sends 0xba when egpu_connected changes, but can miss a change
+ * if something else reads the state first. 0xb9 and 0xbb are also about the
+ * connector, so check on those too
+ */
+static int armoury_wmi_event(struct notifier_block *nb, unsigned long code, void *data)
+{
+	u32 connected;
+
+	switch (code) {
+	case 0xb9:
+	case 0xba:
+	case 0xbb:
+		armoury_refresh_egpu_connected(&connected);
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+static struct notifier_block armoury_wmi_event_nb = {
+	.notifier_call = armoury_wmi_event,
+};
+
+/* The state may have changed while suspended, without an event */
+static int armoury_pm_event(struct notifier_block *nb, unsigned long action, void *data)
+{
+	u32 connected;
+
+	switch (action) {
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		armoury_refresh_egpu_connected(&connected);
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+static struct notifier_block armoury_pm_nb = {
+	.notifier_call = armoury_pm_event,
+};
+
+static void armoury_unregister_notifiers(void)
+{
+	unregister_pm_notifier(&armoury_pm_nb);
+	asus_wmi_unregister_event_notifier(&armoury_wmi_event_nb);
+}
+
 static int asus_fw_attr_add(void)
 {
+	u32 connected;
 	int err;
 
 	asus_armoury.fw_attr_dev = device_create(&firmware_attributes_class, NULL, MKDEV(0, 0),
@@ -955,15 +1050,33 @@ static int asus_fw_attr_add(void)
 	else if (armoury_has_devstate(ASUS_WMI_DEVID_GPU_MODE))
 		asus_armoury.dgpu_disable_dev_id = ASUS_WMI_DEVID_GPU_MODE;
 
+	if (armoury_has_devstate(ASUS_WMI_DEVID_EGPU_CONNECTED)) {
+		err = asus_wmi_register_event_notifier(&armoury_wmi_event_nb);
+		if (err)
+			goto err_remove_file;
+
+		err = register_pm_notifier(&armoury_pm_nb);
+		if (err)
+			goto err_unregister_notifiers;
+
+		/*
+		 * Save the initial state before the file exists. If this
+		 * fails, the first read that works notifies
+		 */
+		armoury_refresh_egpu_connected(&connected);
+	}
+
 	err = sysfs_create_groups(&asus_armoury.fw_attr_kset->kobj,
 				  armoury_attr_groups);
 	if (err) {
 		pr_err("Failed to create firmware attributes groups\n");
-		goto err_remove_file;
+		goto err_unregister_notifiers;
 	}
 
 	return 0;
 
+err_unregister_notifiers:
+	armoury_unregister_notifiers();
 err_remove_file:
 	sysfs_remove_file(&asus_armoury.fw_attr_kset->kobj, &pending_reboot.attr);
 err_destroy_kset:
@@ -1134,6 +1247,8 @@ err_free_tunables:
 
 static void __exit asus_fw_exit(void)
 {
+	armoury_unregister_notifiers();
+
 	sysfs_remove_groups(&asus_armoury.fw_attr_kset->kobj,
 			    armoury_attr_groups);
 

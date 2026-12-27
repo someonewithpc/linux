@@ -75,6 +75,7 @@ module_param(fnlock_default, bool, 0444);
 #define NOTIFY_LID_FLIP			0xfa
 #define NOTIFY_LID_FLIP_ROG		0xbd
 #define NOTIFY_KEYSTONE			0xb4
+#define NOTIFY_EGPU_CONNECTED		0xba
 
 #define ASUS_WMI_FNLOCK_BIOS_DISABLED	BIT(0)
 
@@ -913,6 +914,24 @@ static DEVICE_ATTR_RW(dgpu_disable);
 
 /* eGPU ********************************************************************/
 #if IS_ENABLED(CONFIG_ASUS_WMI_DEPRECATED_ATTRS)
+static int asus_wmi_get_egpu_connected_and_send_event(struct asus_wmi *asus)
+{
+	int result;
+
+	result = asus_wmi_get_devstate_simple(asus, ASUS_WMI_DEVID_EGPU_CONNECTED);
+
+	/*
+	 * This read can make the firmware skip its event, so send it to the
+	 * listeners ourselves. They read the state again, since this result
+	 * may be outdated by then
+	 */
+	if (result >= 0)
+		blocking_notifier_call_chain(&asus_wmi_event_chain,
+					     NOTIFY_EGPU_CONNECTED, NULL);
+
+	return result;
+}
+
 static ssize_t egpu_enable_show(struct device *dev,
 				   struct device_attribute *attr, char *buf)
 {
@@ -945,7 +964,7 @@ static ssize_t egpu_enable_store(struct device *dev,
 	if (enable > 1)
 		return -EINVAL;
 
-	err = asus_wmi_get_devstate_simple(asus, ASUS_WMI_DEVID_EGPU_CONNECTED);
+	err = asus_wmi_get_egpu_connected_and_send_event(asus);
 	if (err < 0) {
 		pr_warn("Failed to get egpu connection status: %d\n", err);
 		return err;
@@ -991,7 +1010,7 @@ static ssize_t egpu_connected_show(struct device *dev,
 	struct asus_wmi *asus = dev_get_drvdata(dev);
 	int result;
 
-	result = asus_wmi_get_devstate_simple(asus, ASUS_WMI_DEVID_EGPU_CONNECTED);
+	result = asus_wmi_get_egpu_connected_and_send_event(asus);
 	if (result < 0)
 		return result;
 
@@ -5375,6 +5394,9 @@ static int asus_wmi_add(struct platform_device *pdev)
 		err = -ENODEV;
 		goto fail_wmi_handler;
 	}
+
+	/* The state may have changed before we could receive events */
+	blocking_notifier_call_chain(&asus_wmi_event_chain, NOTIFY_EGPU_CONNECTED, NULL);
 
 	if (asus->driver->i8042_filter) {
 		err = i8042_install_filter(asus->driver->i8042_filter, NULL);
